@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { rpc } from '@stellar/stellar-sdk';
+import { rpc, xdr } from '@stellar/stellar-sdk';
+import { type Logger, consoleLogger } from '@compliance-adapters/logger';
 import { type EventDecodeMode, decodeScValToJson, decodeTopicToString } from './decode';
 import { type AnyMetricsRegistry, NoopMetricsRegistry } from './metrics';
 
@@ -152,6 +153,13 @@ export interface RawContractEvent {
    * kind.
    */
   value: unknown;
+
+  /**
+   * Set when `decode: 'native'` failed for this event. In that case `topic`
+   * and `value` fall back to base64-encoded XDR and this field carries the
+   * decode error message. Absent when decoding succeeded.
+   */
+  decodeError?: string;
 }
 
 /**
@@ -236,9 +244,13 @@ export interface RpcEventSourceOptions {
    * ScVal. 'native': `scValToNative` is applied to topics and value, encoded
    * JSON-safely (bigint as decimal string, bytes as hex), so consumers and
    * webhook receivers don't need stellar-sdk. Non-string topic segments are
-   * JSON-encoded so `topic` stays `string[]`.
+   * JSON-encoded so `topic` stays `string[]`. If native decoding fails for one
+   * event, that event falls back to base64 XDR with a `decodeError` marker and
+   * polling continues.
    */
   decode?: EventDecodeMode;
+  /** Logger used for warnings such as a per-event decode failure. Defaults to consoleLogger. */
+  logger?: Logger;
   /**
    * Optional topic filters passed through to Soroban RPC `getEvents`. Each
    * filter is an array of 1-4 topic segments (base64 XDR `ScVal` strings),
@@ -265,6 +277,39 @@ const EVENT_TYPES: readonly RpcEventType[] = ['contract', 'system', 'diagnostic'
 
 /** Default per-request timeout for RPC `getEvents` calls (30 seconds). */
 const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_CONTRACT_IDS_PER_FILTER = 5;
+const MAX_FILTERS_PER_REQUEST = 5;
+const MAX_CONTRACT_IDS = MAX_CONTRACT_IDS_PER_FILTER * MAX_FILTERS_PER_REQUEST;
+const MIN_PAGE_LIMIT = 1;
+const MAX_PAGE_LIMIT = 10_000;
+
+/**
+ * Serialises an undecoded ScVal as a base64 XDR string for the decode-error
+ * fallback. Strings pass through unchanged. Returns the original value if the
+ * ScVal cannot be serialised, so one malformed value never fails the page.
+ */
+function encodeFallbackValue(value: unknown): unknown {
+  if (typeof value === 'string') return value;
+  try {
+    if (value instanceof xdr.ScVal) return value.toXDR('base64');
+    if (
+      value !== null &&
+      typeof value === 'object' &&
+      typeof (value as { toXDR?: unknown }).toXDR === 'function'
+    ) {
+      return String((value as { toXDR: (format: 'base64') => unknown }).toXDR('base64'));
+    }
+  } catch {
+    // Fall through and return the original value below.
+  }
+  return value;
+}
+
+/** Topic segments must stay strings, so non-string fallback values use String(). */
+function encodeFallbackTopic(value: unknown): string {
+  const encoded = encodeFallbackValue(value);
+  return typeof encoded === 'string' ? encoded : String(encoded);
+}
 
 // Real Soroban RPC request/response shapes vary slightly by SDK minor version and
 // require live network access to validate, so this class is intentionally kept out
@@ -310,6 +355,7 @@ export class RpcEventSource implements EventSource {
   private readonly rpcUrls: string[];
   private readonly servers = new Map<string, rpc.Server>();
   private readonly metrics: AnyMetricsRegistry;
+  private readonly logger: Logger;
   private startLedger: number | undefined;
   private urlIndex = 0;
   private consecutiveFailures = 0;
@@ -329,6 +375,7 @@ export class RpcEventSource implements EventSource {
       );
     }
     this.metrics = options.metrics ?? new NoopMetricsRegistry();
+    this.logger = options.logger ?? consoleLogger;
     this.startLedger = options.startLedger;
     if (options.contractIds.length === 0) {
       throw new Error(
@@ -601,15 +648,39 @@ export class RpcEventSource implements EventSource {
         value: unknown;
       };
       const native = this.options.decode === 'native';
-      return {
-        id: event.id,
-        contractId: event.contractId,
-        ledger: event.ledger,
-        topic: (event.topic ?? []).map((topicItem) =>
-          native ? decodeTopicToString(topicItem) : String(topicItem),
-        ),
-        value: native ? decodeScValToJson(event.value) : event.value,
-      };
+      if (!native) {
+        return {
+          id: event.id,
+          contractId: event.contractId,
+          ledger: event.ledger,
+          topic: (event.topic ?? []).map((topicItem) => String(topicItem)),
+          value: event.value,
+        };
+      }
+      try {
+        return {
+          id: event.id,
+          contractId: event.contractId,
+          ledger: event.ledger,
+          topic: (event.topic ?? []).map((topicItem) => decodeTopicToString(topicItem)),
+          value: decodeScValToJson(event.value),
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.logger.warn(
+          `horizon-listener: failed to decode event ${event.id}; falling back to base64 XDR`,
+          err,
+        );
+        this.metrics.counter.inc('event_decode', 'failure');
+        return {
+          id: event.id,
+          contractId: event.contractId,
+          ledger: event.ledger,
+          topic: (event.topic ?? []).map((topicItem) => encodeFallbackTopic(topicItem)),
+          value: encodeFallbackValue(event.value),
+          decodeError: message || 'decode failed',
+        };
+      }
     });
 
     // Always surface the cursor returned by the RPC, including on empty pages:
