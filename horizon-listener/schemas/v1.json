@@ -40,6 +40,14 @@
         },
         "value": {
           "description": "Event body: the raw ScVal (base64 XDR when serialized) or, with `decode: 'native'`, its JSON-safe native form."
+        },
+        "txHash": {
+          "type": "string",
+          "description": "Hash of the transaction that emitted the event, when provided by the event source."
+        },
+        "ledgerClosedAt": {
+          "type": "string",
+          "description": "ISO-8601 close time of the ledger containing the event, when provided by the event source."
         }
       }
     },

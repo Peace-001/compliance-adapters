@@ -152,6 +152,19 @@ export interface RawContractEvent {
    * kind.
    */
   value: unknown;
+
+  /**
+   * Hash of the transaction that emitted this event, when the source provides
+   * it. Lets compliance systems link an alert to its on-chain transaction
+   * without querying the RPC again.
+   */
+  txHash?: string;
+
+  /**
+   * Time at which the ledger containing this event was closed, when the source
+   * provides it (ISO-8601 string, e.g. `"2026-12-16T00:00:00Z"`).
+   */
+  ledgerClosedAt?: string;
 }
 
 /**
@@ -265,6 +278,11 @@ const EVENT_TYPES: readonly RpcEventType[] = ['contract', 'system', 'diagnostic'
 
 /** Default per-request timeout for RPC `getEvents` calls (30 seconds). */
 const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_CONTRACT_IDS_PER_FILTER = 5;
+const MAX_FILTERS_PER_REQUEST = 5;
+const MAX_CONTRACT_IDS = MAX_CONTRACT_IDS_PER_FILTER * MAX_FILTERS_PER_REQUEST;
+const MIN_PAGE_LIMIT = 1;
+const MAX_PAGE_LIMIT = 10_000;
 
 // Real Soroban RPC request/response shapes vary slightly by SDK minor version and
 // require live network access to validate, so this class is intentionally kept out
@@ -599,8 +617,13 @@ export class RpcEventSource implements EventSource {
         ledger: number;
         topic?: unknown[];
         value: unknown;
+        txHash?: unknown;
+        ledgerClosedAt?: unknown;
       };
       const native = this.options.decode === 'native';
+      const txHash = typeof event.txHash === 'string' ? event.txHash : undefined;
+      const ledgerClosedAt =
+        typeof event.ledgerClosedAt === 'string' ? event.ledgerClosedAt : undefined;
       return {
         id: event.id,
         contractId: event.contractId,
@@ -609,6 +632,8 @@ export class RpcEventSource implements EventSource {
           native ? decodeTopicToString(topicItem) : String(topicItem),
         ),
         value: native ? decodeScValToJson(event.value) : event.value,
+        ...(txHash !== undefined ? { txHash } : {}),
+        ...(ledgerClosedAt !== undefined ? { ledgerClosedAt } : {}),
       };
     });
 
