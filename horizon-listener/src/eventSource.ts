@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { rpc } from '@stellar/stellar-sdk';
+import { rpc, xdr } from '@stellar/stellar-sdk';
 import { type EventDecodeMode, decodeScValToJson, decodeTopicToString } from './decode';
 import { type AnyMetricsRegistry, NoopMetricsRegistry } from './metrics';
 
@@ -232,11 +232,12 @@ export interface RpcEventSourceOptions {
    */
   timeoutMs?: number;
   /**
-   * 'none' (default): topics are `String()`-ed and `value` is the raw SDK
-   * ScVal. 'native': `scValToNative` is applied to topics and value, encoded
-   * JSON-safely (bigint as decimal string, bytes as hex), so consumers and
-   * webhook receivers don't need stellar-sdk. Non-string topic segments are
-   * JSON-encoded so `topic` stays `string[]`.
+   * 'none' (default): `ScVal` topics and values are serialised as base64-encoded
+   * XDR strings, matching the Soroban RPC wire format. 'native': `scValToNative`
+   * is applied to topics and value, encoded JSON-safely (bigint as decimal
+   * string, bytes as hex), so consumers and webhook receivers don't need
+   * stellar-sdk. Non-string topic segments are JSON-encoded so `topic` stays
+   * `string[]`.
    */
   decode?: EventDecodeMode;
   /**
@@ -265,6 +266,36 @@ const EVENT_TYPES: readonly RpcEventType[] = ['contract', 'system', 'diagnostic'
 
 /** Default per-request timeout for RPC `getEvents` calls (30 seconds). */
 const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_CONTRACT_IDS_PER_FILTER = 5;
+const MAX_FILTERS_PER_REQUEST = 5;
+const MAX_CONTRACT_IDS = MAX_CONTRACT_IDS_PER_FILTER * MAX_FILTERS_PER_REQUEST;
+const MIN_PAGE_LIMIT = 1;
+const MAX_PAGE_LIMIT = 10_000;
+
+/**
+ * Returns the base64 XDR representation of an undecoded ScVal. Strings are
+ * already serialised (either base64 XDR from a raw source or a plain string
+ * from a custom source) and pass through unchanged so existing callers keep
+ * working. The SDK returns ScVal instances that expose `toXDR('base64')`.
+ */
+function encodeScValBase64(value: unknown): unknown {
+  if (typeof value === 'string') return value;
+  if (value instanceof xdr.ScVal) return value.toXDR('base64');
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    typeof (value as { toXDR?: unknown }).toXDR === 'function'
+  ) {
+    return (value as { toXDR: (format: 'base64') => string }).toXDR('base64');
+  }
+  return value;
+}
+
+/** Topic segments must stay strings, so non-ScVal objects fall back to String(). */
+function encodeScValTopicBase64(value: unknown): string {
+  const encoded = encodeScValBase64(value);
+  return typeof encoded === 'string' ? encoded : String(encoded);
+}
 
 // Real Soroban RPC request/response shapes vary slightly by SDK minor version and
 // require live network access to validate, so this class is intentionally kept out
@@ -606,9 +637,9 @@ export class RpcEventSource implements EventSource {
         contractId: event.contractId,
         ledger: event.ledger,
         topic: (event.topic ?? []).map((topicItem) =>
-          native ? decodeTopicToString(topicItem) : String(topicItem),
+          native ? decodeTopicToString(topicItem) : encodeScValTopicBase64(topicItem),
         ),
-        value: native ? decodeScValToJson(event.value) : event.value,
+        value: native ? decodeScValToJson(event.value) : encodeScValBase64(event.value),
       };
     });
 
